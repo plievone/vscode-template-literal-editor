@@ -2,6 +2,9 @@
 
 import * as vscode from 'vscode';
 import * as ts from 'typescript';
+import * as os from 'os';
+import * as path from 'path';
+import { promises as fs } from 'fs';
 import throttle = require('lodash.throttle');
 
 // TODO Clean up defensive development guards (DEBUG, most try-catches, etc), as the extension seems to work without errors,
@@ -9,7 +12,34 @@ import throttle = require('lodash.throttle');
 
 // TODO Clean up artificial delays to only those that are really needed, but testing those seems flaky.
 
+const DEFAULT_TAG_LANGS: Record<string, string> = {
+    javascript: 'javascript',
+    html: 'html',
+    css: 'css',
+    sql: 'sql',
+    gql: 'graphql',
+    graphql: 'graphql',
+    md: 'markdown',
+    markdown: 'markdown',
+    c: 'c',
+    cpp: 'cpp',
+    cxx: 'cpp',
+    python: 'python',
+    py: 'python',
+    sh: 'shellscript',
+    bash: 'shellscript',
+    xml: 'xml',
+    json: 'json',
+    yaml: 'yaml'
+};
+
 const SYNC_THROTTLE_MS = 100;
+
+const isJsTsLanguageId = (lang: string) =>
+    lang === 'typescript' ||
+    lang === 'typescriptreact' ||
+    lang === 'javascript' ||
+    lang === 'javascriptreact';
 
 const DEBUG = false;
 
@@ -22,6 +52,7 @@ if (DEBUG) {
 // Tracks all documents with open subdocuments
 const activeDocuments = new Map<vscode.TextDocument, {
     subdoc: vscode.TextDocument,
+    behavior: Behavior,
     closeSubdocumentWithReason(reason: string): Promise<void>,
 }>();
 
@@ -54,7 +85,11 @@ export function activate(_context: vscode.ExtensionContext) {
             await findAndOpenLiteralUnderCursor(editor);
         } catch (err) {
             if (DEBUG) {
-                console.error('openSubdocument error: %s', err && err.stack || err);
+                if (err instanceof Error && err.stack) {
+                    console.error('openSubdocument error: %s', err.stack);
+                } else {
+                    console.error('openSubdocument error: %s', err);
+                }
             }
         } finally {
             opening = false;
@@ -69,7 +104,11 @@ export function activate(_context: vscode.ExtensionContext) {
             }
         } catch (err) {
             if (DEBUG) {
-                console.error('closeSubdocuments error: %s', err && err.stack || err);
+                if (err instanceof Error && err.stack) {
+                    console.error('openSubdocument error: %s', err.stack);
+                } else {
+                    console.error('openSubdocument error: %s', err);
+                }
             }
         }
     });
@@ -89,13 +128,27 @@ export function activate(_context: vscode.ExtensionContext) {
                 try {
                     matcher = new RegExp(config.get(doc.languageId) as string, 'g');
                 } catch (err) {
-                    console.error(
-                        'INVALID REGEX in templateLiteralEditor.regexes.%s: %s\n%s',
-                        doc.languageId, config.get(doc.languageId), err && err.stack || err
-                    );
-                    await vscode.window.showErrorMessage(
-                        `Invalid regex in templateLiteralEditor.regexes.${doc.languageId}: ${config.get(doc.languageId)}\n${err && err.stack || err}`
-                    );
+                    if (err instanceof Error && err.stack) {
+                        console.error(
+                            'INVALID REGEX in templateLiteralEditor.regexes.%s: %s\n%s',
+                            doc.languageId, config.get(doc.languageId), err.stack
+                        );
+
+                        await vscode.window.showErrorMessage(
+                            `Invalid regex in templateLiteralEditor.regexes.${doc.languageId}: ${config.get(doc.languageId)}\n${err && err.stack || err}`
+                        );
+                    } else {
+                        console.error(
+                            'INVALID REGEX in templateLiteralEditor.regexes.%s: %s\n%s',
+                            doc.languageId, config.get(doc.languageId), err
+                        );
+
+                        await vscode.window.showErrorMessage(
+                            `Invalid regex in templateLiteralEditor.regexes.${doc.languageId}: ${config.get(doc.languageId)}\n${err}`
+                        );
+                    }
+
+
                     throw err;
                 }
                 let match: RegExpExecArray | null;
@@ -113,7 +166,7 @@ export function activate(_context: vscode.ExtensionContext) {
                         }
                     }
                 }
-            } else if (doc.languageId === 'typescript' || doc.languageId === 'javascript') {
+            } else if (isJsTsLanguageId(doc.languageId)) {
                 // Default JS and TS to proper tokenizing instead of regexp matching
                 const source = ts.createSourceFile(doc.fileName, doc.getText(), ts.ScriptTarget.Latest, /*setParentNodes*/ true);
                 // Find the outermost template literal
@@ -137,29 +190,36 @@ export function activate(_context: vscode.ExtensionContext) {
                 // Omitted
             }
 
+
+
             if (templateStart !== 0) {
-                const languages = await vscode.languages.getLanguages();
-                // How to get proper language list, with icons etc?
-                // Not possible yet I guess:
-                // https://github.com/Microsoft/vscode/blob/5aea732/src/vs/workbench/browser/parts/editor/editorStatus.ts#L747-L763
-                const sorted = [previouslyPickedLanguage].concat(languages.filter(lang => lang !== previouslyPickedLanguage));
-                const pickedLanguage = await vscode.window.showQuickPick(sorted, { placeHolder: 'Open in Language Mode' });
-                if (pickedLanguage) {
-                    previouslyPickedLanguage = pickedLanguage;
-                    try {
-                        await activateSubdocument(
-                            pickedLanguage,
-                            editor,
-                            doc.positionAt(templateStart),
-                            doc.positionAt(templateEnd),
-                        );
-                    } catch (err) {
-                        if (DEBUG) {
-                            console.error('ACTIVATION ERROR: %s', err && err.stack || err);
-                        }
-                        throw err;
-                    };
+                const baseBehavior = readDefaultBehavior();
+                const pragma = parseSingleLineTlePragma(doc, templateStart);
+
+                // 1) choose language
+                let pickedLanguage: string | null = null;
+                if (pragma?.lang) {
+                    pickedLanguage = pragma.lang;
+                } else {
+                    const languages = await vscode.languages.getLanguages();
+                    const sorted = [previouslyPickedLanguage].concat(languages.filter(l => l !== previouslyPickedLanguage));
+                    pickedLanguage = await vscode.window.showQuickPick(sorted, { placeHolder: 'Open in Language Mode' }) || null;
                 }
+                if (!pickedLanguage) return; // user cancelled
+                previouslyPickedLanguage = pickedLanguage;
+
+                // 2) compute behavior from defaults + pragma
+                const behavior = behaviorFrom(baseBehavior, pragma || null);
+
+                // 3) go
+                await activateSubdocument(
+                    pickedLanguage,
+                    editor,
+                    doc.positionAt(templateStart),
+                    doc.positionAt(templateEnd),
+                    behavior
+                );
+                return;
             } else {
                 console.warn(
                     'Literal not found under cursor. If in error, please modify the source or templateLiteralEditor.regexes.%s configuration for your needs',
@@ -173,7 +233,11 @@ export function activate(_context: vscode.ExtensionContext) {
             }
         } catch (err) {
             if (DEBUG) {
-                console.error('findAndOpenLiteralUnderCursor error: %s', err && err.stack || err);
+                if (err instanceof Error && err.stack) {
+                    console.error('findAndOpenLiteralUnderCursor error: %s', err.stack);
+                } else {
+                    console.error('findAndOpenLiteralUnderCursor error: %s', err);
+                }
             }
             throw err;
         }
@@ -184,6 +248,7 @@ export function activate(_context: vscode.ExtensionContext) {
         editor: vscode.TextEditor,
         start: vscode.Position,
         end: vscode.Position,
+        behavior: Behavior
     ) {
         const doc = editor.document;
         // Keep track of document range where template literal resides
@@ -217,11 +282,50 @@ export function activate(_context: vscode.ExtensionContext) {
         // Create subdocument with chosen language.
         // Could be made configurable depending on template tag, keybinding, etc.
 
-        // Always creates a new untitled file.
-        // NOTE: setting content here to fix undo history including the initially empty doc. v1.11 api only
-        const subdoc = await vscode.workspace.openTextDocument({ language, content: doc.getText(templateRange) });
+        // Create a temp file with correct extension for the language
+        const ext = vscode.languages.getLanguages().then(() => {
+            // crude but fine for known languages
+            const map: Record<string, string> = {
+                javascript: 'js', typescript: 'ts',
+                html: 'html', css: 'css', sql: 'sql',
+                c: 'c', cpp: 'cpp', python: 'py', shellscript: 'sh',
+                json: 'json', xml: 'xml', markdown: 'md'
+            };
+            return map[language] || language;
+        });
 
-        activeDocuments.set(doc, { subdoc, async closeSubdocumentWithReason() { } });
+        const tempDir = path.join(os.tmpdir(), 'tle-subdocs');
+        await fs.mkdir(tempDir, { recursive: true });
+        const tempPath = path.join(tempDir, `tle-${Date.now()}-${Math.random().toString(36).slice(2)}.${await ext}`);
+
+        // figure base indent columns once as you do already
+        const lineInfo = doc.lineAt(templateRange.start.line);
+        const baseCols = lineInfo.firstNonWhitespaceCharacterIndex;
+
+        const openedRaw = doc.getText(templateRange);
+        const nl = (doc.eol === vscode.EndOfLine.LF) ? '\n' : '\r\n';
+
+        // REPLACE this:
+        // let openedContent = stripIndentFrom(openedRaw, baseCols, doc.eol, editor.options);
+
+        // WITH this:
+        let openedContent = behavior.stripIndentOnOpen
+            ? stripIndentFrom(openedRaw, baseCols, doc.eol, editor.options)
+            : openedRaw;
+
+        // keep your “exactly one leading blank line” normalization if you still want it:
+        openedContent = openedContent.replace(/^(?:\r?\n)*/, nl);
+
+        await fs.writeFile(tempPath, openedContent, 'utf8');
+
+        const subdoc = await vscode.workspace.openTextDocument(vscode.Uri.file(tempPath));
+        await vscode.languages.setTextDocumentLanguage(subdoc, language);
+
+        activeDocuments.set(doc, {
+            subdoc,
+            behavior,
+            async closeSubdocumentWithReason(_reason: string) { /* ... */ }
+        });
 
         // Open subeditor in side by side view. Note that editor arrangement is fixed for simplicity.
         // NOTE: use these, as editor objects will be stale when refocused in tabs, and won't reflect group changes in any case.
@@ -229,7 +333,6 @@ export function activate(_context: vscode.ExtensionContext) {
         const subeditorViewColumn = editorViewColumn === vscode.ViewColumn.One ? vscode.ViewColumn.Two : vscode.ViewColumn.One;
 
         const subeditor = await vscode.window.showTextDocument(subdoc, subeditorViewColumn);
-        // Artificial delay, seems to fix original editor scrolling half a line sometimes. Perhaps due to revealLine (below).
         await shortDelay();
 
         // Move cursor to proper position
@@ -318,7 +421,11 @@ export function activate(_context: vscode.ExtensionContext) {
                     await closeSubdocumentWithReason('Source document closed. This virtual document can be closed.');
                 } catch (err) {
                     if (DEBUG) {
-                        console.error('documentCloseListener error: %s', err && err.stack || err);
+                        if (err instanceof Error && err.stack) {
+                            console.error('documentCloseListener error: %s', err.stack);
+                        } else {
+                            console.error('documentCloseListener error: %s', err);
+                        }
                     }
                 }
             }
@@ -329,7 +436,11 @@ export function activate(_context: vscode.ExtensionContext) {
                     await closeSubdocumentWithReason('Subdocument closed. This virtual document can be closed.');
                 } catch (err) {
                     if (DEBUG) {
-                        console.error('subdocumentCloseListener error: %s', err && err.stack || err);
+                        if (err instanceof Error && err.stack) {
+                            console.error('subdocumentCloseListener error: %s', err.stack);
+                        } else {
+                            console.error('subdocumentCloseListener error: %s', err);
+                        }
                     }
                 }
             }
@@ -349,10 +460,19 @@ export function activate(_context: vscode.ExtensionContext) {
         function newSaveOverride(): vscode.Disposable {
             return vscode.commands.registerTextEditorCommand('workbench.action.files.save', async () => {
                 try {
-                    await doc.save();
+                    const active = vscode.window.activeTextEditor?.document;
+                    if (active === subdoc) {
+                        await subdoc.save();   // save the temp file (lets format-on-save extensions run)
+                    } else {
+                        await doc.save();      // save the parent TS/TSX file
+                    }
                 } catch (err) {
                     if (DEBUG) {
-                        console.error('Saving of document failed: %s', err && err.stack || err);
+                        if (err instanceof Error && err.stack) {
+                            console.error('Saving of document failed: %s', err.stack);
+                        } else {
+                            console.error('Saving of document failed: %s', err);
+                        }
                     }
                     saveOverride.dispose();
                 }
@@ -524,33 +644,61 @@ export function activate(_context: vscode.ExtensionContext) {
                 // We have to always take a new reference to the editor, as it may have been hidden
                 // and a new editor may need to be created.
                 const newEditor = await vscode.window.showTextDocument(doc, editorViewColumn, /*preserveFocus*/ true);
-                const editOk = await newEditor.edit(editBuilder => {
-                    // We don't care about actual edits and partial templateRange synchronization,
-                    // just copy everything in case there are changes
 
-                    // Mark next edit as originating from subdocument. Does not consider multiple edits
-                    // at the same time to both documents.
+                // pull per-literal behavior we stored
+                const { behavior } = activeDocuments.get(doc)!;
+
+                // Build indent based on the START of the line (not the backtick column),
+                // then push N extra levels.
+                let indent = '';
+                let closeIndentStr = '';
+                const raw = subdoc.getText();
+                const nl = (doc.eol === vscode.EndOfLine.LF) ? '\n' : '\r\n';
+
+                let content = raw;
+
+                if (behavior.offsetIndentOnSync) {
+                    const lineInfo = doc.lineAt(templateRange.start.line);
+                    const baseCols = lineInfo.firstNonWhitespaceCharacterIndex;
+                    const baseIndentStr = makeIndentString(newEditor.options, baseCols);
+
+                    const tabSize = typeof newEditor.options.tabSize === 'number' ? newEditor.options.tabSize : 4;
+                    const oneLevel = (newEditor.options.insertSpaces === false) ? '\t' : ' '.repeat(tabSize);
+                    const extra = oneLevel.repeat(Math.max(0, behavior.extraIndentLevels));
+
+                    indent = baseIndentStr + extra;   // code lines
+                    closeIndentStr = baseIndentStr;   // closing backtick one level less than code
+
+                    // indent the code
+                    content = applyIndentOffsetTo(raw, indent, doc.eol);
+
+                    // ensure a trailing newline, then place closing backtick indent
+                    const trimmed = content.replace(/[ \t]+$/g, '');
+                    content = trimmed.endsWith(nl) ? trimmed : trimmed + nl;
+                    content += closeIndentStr;
+                }
+
+                const editOk = await newEditor.edit(editBuilder => {
                     changeOrigin = 'subdocument';
-                    editBuilder.replace(templateRange, subdoc.getText());
-                    // We calculate new range based on subdoc size. Depends on both documents having the same config.
+                    editBuilder.replace(templateRange, content);
+
+                    const newLines = content.split(/\r\n|\r|\n/);
                     templateRange = new vscode.Range(
-                        // Start row and col stay the same
                         templateRange.start.line,
                         templateRange.start.character,
-                        // End row depends on subdoc line count
-                        templateRange.start.line + subdoc.lineCount - 1,
-                        // End col depends on whether there is only single line or more
-                        (subdoc.lineCount === 1 ? templateRange.start.character : 0) +
-                        subdoc.lineAt(subdoc.lineCount - 1).range.end.character
-                    )
+                        templateRange.start.line + newLines.length - 1,
+                        (newLines.length === 1 ? templateRange.start.character : 0) +
+                        (newLines.length ? newLines[newLines.length - 1].length : 0)
+                    );
                 });
-                if (!editOk) {
-                    // If there are multiple edits, they may not succeed, and then templateRange will be out of sync. Better to fail then.
-                    throw new Error('Sync to document did not succeed');
-                }
+                if (!editOk) throw new Error('Sync to document did not succeed');
             } catch (err) {
                 if (DEBUG) {
-                    console.error('DOC SYNC ERROR %s', err && err.stack || err);
+                    if (err instanceof Error && err.stack) {
+                        console.error('DOC SYNC ERROR %s', err.stack);
+                    } else {
+                        console.error('DOC SYNC ERROR %s', err);
+                    }
                 }
                 try {
                     await closeSubdocumentWithReason(
@@ -558,7 +706,11 @@ export function activate(_context: vscode.ExtensionContext) {
                     );
                 } catch (err2) {
                     if (DEBUG) {
-                        console.error('throttledSyncToDocument error: %s', err2 && err2.stack || err2);
+                        if (err2 instanceof Error && err2.stack) {
+                            console.error('throttledSyncToDocument error: %s', err2.stack);
+                        } else {
+                            console.error('throttledSyncToDocument error: %s', err2);
+                        }
                     }
                 }
             } finally {
@@ -609,7 +761,11 @@ export function activate(_context: vscode.ExtensionContext) {
                 }
             } catch (err) {
                 if (DEBUG) {
-                    console.error('SUBDOC SYNC ERROR %s', err && err.stack || err);
+                    if (err instanceof Error && err.stack) {
+                        console.error('SUBDOC SYNC ERROR %s', err.stack);
+                    } else {
+                        console.error('SUBDOC SYNC ERROR %s', err);
+                    }
                 }
                 try {
                     await closeSubdocumentWithReason(
@@ -617,7 +773,11 @@ export function activate(_context: vscode.ExtensionContext) {
                     );
                 } catch (err2) {
                     if (DEBUG) {
-                        console.error('throttledSyncToSubdocument error: %s', err2 && err2.stack || err2);
+                        if (err2 instanceof Error && err2.stack) {
+                            console.error('throttledSyncToSubdocument error: %s', err2.stack);
+                        } else {
+                            console.error('throttledSyncToSubdocument error: %s', err2);
+                        }
                     }
                 }
             } finally {
@@ -644,9 +804,22 @@ export function activate(_context: vscode.ExtensionContext) {
                 // Close untitled subdocs via action, moves focus so may pipe quick keypresses to wrong doc unfortunately
                 await closeSubeditor();
 
+                // Cleanup temp directory
+                try {
+                    const dir = path.dirname(subdoc.uri.fsPath);
+                    if (path.basename(dir).startsWith('tle-')) {
+                        await removeDirRecursive(dir);
+                    }
+                } catch (e) {
+                    if (DEBUG) console.warn('Temp cleanup failed:', e);
+                }
             } catch (err) {
                 if (DEBUG) {
-                    console.error('closeSubdocumentWithReason error: %s', err && err.stack || err);
+                    if (err instanceof Error && err.stack) {
+                        console.error('closeSubdocumentWithReason error: %s', err.stack);
+                    } else {
+                        console.error('closeSubdocumentWithReason error: %s', err);
+                    }
                 }
                 throw err;
             }
@@ -750,14 +923,18 @@ export function activate(_context: vscode.ExtensionContext) {
                     }
                 } catch (err) {
                     if (DEBUG) {
-                        console.error('DISPOSE ERR %s', err && err.stack || err);
+                        if (err instanceof Error && err.stack) {
+                            console.error('DISPOSE ERR %s', err.stack);
+                        } else {
+                            console.error('DISPOSE ERR %s', err);
+                        }
                     }
                 }
             }
         }
 
         // We are ready, update document disposer to the proper one
-        activeDocuments.set(doc, { subdoc, closeSubdocumentWithReason });
+        activeDocuments.set(doc, { subdoc, behavior, closeSubdocumentWithReason });
     }
 }
 
@@ -801,6 +978,157 @@ async function shortDelay() {
     });
 }
 
+async function removeDirRecursive(dir: string) {
+    try {
+        const entries = await fs.readdir(dir, { withFileTypes: true } as any);
+        for (const e of entries) {
+            const p = path.join(dir, e);
+            if ((e as any).isDirectory?.()) {
+                await removeDirRecursive(p);
+            } else {
+                await fs.unlink(p).catch(() => { });
+            }
+        }
+        await fs.rmdir(dir).catch(() => { });
+    } catch {
+        // ignore
+    }
+}
+
+type Behavior = {
+    stripIndentOnOpen: boolean;   // NEW
+    offsetIndentOnSync: boolean;
+    extraIndentLevels: number;
+};
+
+function readDefaultBehavior(): Behavior {
+    const cfg = vscode.workspace.getConfiguration('templateLiteralEditor');
+    return {
+        stripIndentOnOpen: cfg.get<boolean>('stripIndentOnOpen', false),
+        offsetIndentOnSync: cfg.get<boolean>('offsetIndentOnSync', false),
+        extraIndentLevels: Math.max(0, cfg.get<number>('extraIndentLevels', 1) ?? 1),
+    };
+}
+
+function makeIndentString(editorOpts: vscode.TextEditorOptions, columns: number): string {
+    const insertSpaces = editorOpts.insertSpaces !== false;
+    const tabSize = typeof editorOpts.tabSize === 'number' ? editorOpts.tabSize : 4;
+    if (!insertSpaces) {
+        const tabs = Math.floor(columns / tabSize);
+        const spaces = columns % tabSize;
+        return '\t'.repeat(tabs) + ' '.repeat(spaces);
+    }
+    return ' '.repeat(columns);
+}
+
+function applyIndentOffsetTo(text: string, indent: string, eol: vscode.EndOfLine): string {
+    const nl = (eol === vscode.EndOfLine.LF) ? '\n' : '\r\n';
+    return text
+        .split(/\r\n|\r|\n/)
+        .map(line => (line.length ? indent + line : line))
+        .join(nl);
+}
+
+function stripIndentFrom(
+    text: string,
+    maxColumns: number,
+    eol: vscode.EndOfLine,
+    opts: vscode.TextEditorOptions
+): string {
+    const tabSize = typeof opts.tabSize === 'number' ? opts.tabSize : 4;
+    const nl = (eol === vscode.EndOfLine.LF) ? '\n' : '\r\n';
+    return text
+        .split(/\r\n|\r|\n/)
+        .map(line => {
+            if (!line.length) return line;
+            let i = 0, cols = 0;
+            while (i < line.length && (line[i] === ' ' || line[i] === '\t') && cols < maxColumns) {
+                if (line[i] === ' ') { cols += 1; i++; } else { cols += tabSize; i++; }
+            }
+            return line.slice(i);
+        })
+        .join(nl);
+}
+
+type Pragma = {
+    lang?: string;
+    strip?: boolean;
+    offset?: boolean;
+    levels?: number;
+};
+
+/** Parse a single-line tle pragma either:
+ *   // tle: lang=c, offset=true, levels=1
+ * or
+ *   /* tle: lang=c, offset=true, levels=1 *\/
+ * It looks ONLY on the same line (left of backtick) OR the immediately previous non-empty line.
+ */
+function parseSingleLineTlePragma(
+    doc: vscode.TextDocument,
+    templateStart: number
+): Pragma | null {
+    const backtickPos = doc.positionAt(templateStart);
+
+    // collect up to 2 places: same line (left of backtick) + previous non-empty line
+    const spots: string[] = [];
+    spots.push(doc.lineAt(backtickPos.line).text.slice(0, backtickPos.character));
+
+    // previous non-empty line (only one)
+    let prev = backtickPos.line - 1;
+    while (prev >= 0) {
+        const t = doc.lineAt(prev).text;
+        if (t.trim().length === 0) { prev--; continue; }
+        spots.push(t);
+        break;
+    }
+
+    // regex that finds `tle:` then captures until end of comment/line (single-line only)
+    const re = /tle:\s*([^*/\r\n]+)/i;
+
+    for (const s of spots) {
+        const m = re.exec(s);
+        if (!m) continue;
+
+        const raw = m[1]; // e.g. "lang=c, offset=true, levels=1"
+        const parts = raw.split(',').map(x => x.trim()).filter(Boolean);
+
+        const out: Pragma = {};
+        for (const p of parts) {
+            const [kRaw, vRaw] = p.split('=').map(x => (x ?? '').trim());
+            const k = kRaw.toLowerCase();
+            const v = vRaw;
+
+            if (!k) continue;
+
+            if (k === 'lang') {
+                // Accept a VS Code language id or a shorthand key from DEFAULT_TAG_LANGS
+                const direct = v;
+                const mapped = DEFAULT_TAG_LANGS[v.toLowerCase()];
+                out.lang = mapped || direct;
+            } else if (k === 'offset') {
+                const vl = v.toLowerCase();
+                out.offset = (vl === 'true' || vl === '1');
+            } else if (k === 'levels') {
+                const n = Number(v);
+                if (!Number.isNaN(n) && n >= 0) out.levels = n;
+            } else if (k === 'strip' || k === 'stripindent') {
+                const vl = v.toLowerCase();
+                out.strip = (vl === 'true' || vl === '1');
+            }
+        }
+        return out;
+    }
+    return null;
+}
+
+function behaviorFrom(defaults: Behavior, pragma: Pragma | null): Behavior {
+    return {
+        stripIndentOnOpen: pragma?.strip ?? defaults.stripIndentOnOpen,   // NEW
+        offsetIndentOnSync: pragma?.offset ?? defaults.offsetIndentOnSync,
+        extraIndentLevels: pragma?.levels ?? defaults.extraIndentLevels,
+    };
+}
+
 // Cleanup on exit, to avoid stale editors on reload. Earlier this wouldn't work, and still cannot be tested on Extension
 // Development Host, but now seems to usually work ok (at least something clears the editors).
 export async function deactivate(_context: vscode.ExtensionContext) {
@@ -810,7 +1138,11 @@ export async function deactivate(_context: vscode.ExtensionContext) {
         }
     } catch (err) {
         if (DEBUG) {
-            console.error('DEACTIVATE error: %s', err && err.stack || err);
+            if (err instanceof Error && err.stack) {
+                console.error('DEACTIVATE error: %s', err.stack);
+            } else {
+                console.error('DEACTIVATE error: %s', err);
+            }
         }
     }
 }

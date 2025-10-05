@@ -142,6 +142,22 @@
                     "additionalProperties": {
                         "type": "string"
                     }
+                },
+                "templateLiteralEditor.stripIndentOnOpen": {
+                    "type": "boolean",
+                    "default": false,
+                    "markdownDescription": "When opening the subdocument, strip indentation relative to the start of the line with the opening backtick so editing is flush-left."
+                },
+                "templateLiteralEditor.offsetIndentOnSync": {
+                    "type": "boolean",
+                    "default": false,
+                    "markdownDescription": "When syncing back into the template literal, indent the embedded code relative to the line start."
+                },
+                "templateLiteralEditor.extraIndentLevels": {
+                    "type": "number",
+                    "default": 1,
+                    "minimum": 0,
+                    "markdownDescription": "How many extra indent levels to add when offsetIndentOnSync is enabled. One level = a single tab if tabs, otherwise 'tabSize' spaces."
                 }
             }
         }
